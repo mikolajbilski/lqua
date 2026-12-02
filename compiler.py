@@ -962,8 +962,6 @@ class Compiler:
 
     def prelude_and_conclusion(self, p: X86Def) -> X86Def:
         callee_used_count = len(self.used_callee)
-        self.log(callee_used_count)
-        self.log(self.stack_var_count)
         alignment = 8 * (self.round_up_to_even(callee_used_count + self.stack_var_count) - callee_used_count)
         prelude = [
             pushreg("rbp"),
