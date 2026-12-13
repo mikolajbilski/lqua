@@ -63,6 +63,7 @@ class Compiler:
     stack_var_count: int
     basic_blocks: dict[str, list[stmt]]
     function_arity: dict[str, int]
+    local_names: set[str]
     current_function: str
 
     def _generate_unique_var(self) -> ast.Name:
@@ -71,7 +72,7 @@ class Compiler:
         return ast.Name(name)
 
     def _generate_block_name(self) -> str:
-        name = "block_" + str(self.block_suffix)
+        name = "block." + str(self.block_suffix)
         self.block_suffix += 1
         return name
 
@@ -121,9 +122,20 @@ class Compiler:
             ):
                 reads.update([s1, s2])
             case Instr(
-                instr=("xorq"),
+                instr=("xorq" | "andq" | "sarq"),
                 args=(arg() as s, arg() as d)
             ):
+                reads.update([s, d])
+                writes.update([d])
+            case Instr(
+                instr=("testq"),
+                args=(arg() as s1, arg() as s2)
+            ):
+                reads.update([s1, s2])
+            case Instr(
+                instr=name,
+                args=(arg() as s, arg() as d)
+            ) if isinstance(name, str) and name.startswith("cmov"):
                 reads.update([s, d])
                 writes.update([d])
             case Instr(
@@ -235,11 +247,11 @@ class Compiler:
         match e:
             case ast.Call(func=Name('input_int'), args=[]):
                 return e
-            case ast.Call(func=Name(f), args=args) if f in self.function_arity:
+            case ast.Call(func=Name(f), args=args) if f in self.function_arity and f not in self.local_names:
                 if len(args) != self.function_arity[f]:
                     raise ValueError(f"{f}() takes {self.function_arity[f]} argument(s), {len(args)} given")
                 return ast.Call(Name(f), [self.shrink_exp(a) for a in args], [])
-            case Name(f) if f in self.function_arity:
+            case Name(f) if f in self.function_arity and f not in self.local_names:
                 raise NotImplementedError(f"{f} is a function and cannot be used as a value")
             case ast.Constant() | Name():
                 return e
@@ -265,10 +277,29 @@ class Compiler:
                 shrunk = [self.shrink_exp(v) for v in values]
                 result = shrunk[-1]
                 for v in reversed(shrunk[:-1]):
-                    result = ast.IfExp(v, ast.Constant(True), result)
+                    if self.is_bool(v):
+                        result = ast.IfExp(v, ast.Constant(True), result)
+                    elif isinstance(v, (Name, ast.Constant)):
+                        result = ast.IfExp(v, v, result)
+                    else:
+                        t = self._generate_unique_var()
+                        result = ast.IfExp(ast.NamedExpr(t, v), t, result)
                 return result
             case _:
                 raise SyntaxError(f"Unsupported expression type in shrink: {e}")
+
+    def is_bool(self, e: expr) -> bool:
+        match e:
+            case ast.Compare() | ast.UnaryOp(ast.Not()) | ast.Constant(value=bool()):
+                return True
+            case ast.IfExp(_, body, orelse):
+                return self.is_bool(body) and self.is_bool(orelse)
+            case _:
+                return False
+
+    def shrink_stmts(self, stmts: list[stmt]) -> list[stmt]:
+        return [self.shrink_stmt(s) for s in stmts
+                if not isinstance(s, (ast.Pass, ast.Import, ast.ImportFrom))]
 
     def shrink_stmt(self, s: stmt) -> stmt:
         match s:
@@ -276,16 +307,16 @@ class Compiler:
                 return ast.Assign(targets=[target], value=self.shrink_exp(exp))
             case ast.Expr(value=ast.Call(func=Name('print'), args=[exp])):
                 return ast.Expr(ast.Call(func=Name('print'), args=[self.shrink_exp(exp)]))
-            case ast.Expr(value=ast.Call() as call):
-                return ast.Expr(self.shrink_exp(call))
+            case ast.Expr(value=exp):
+                return ast.Expr(self.shrink_exp(exp))
             case ast.If(test, body, orelse):
                 return ast.If(self.shrink_exp(test),
-                              [self.shrink_stmt(s) for s in body],
-                              [self.shrink_stmt(s) for s in orelse]
+                              self.shrink_stmts(body),
+                              self.shrink_stmts(orelse)
                               )
             case ast.While(test, body, []):
                 return ast.While(self.shrink_exp(test),
-                                 [self.shrink_stmt(s) for s in body],
+                                 self.shrink_stmts(body),
                                  []
                                  )
             case ast.Return(value):
@@ -301,13 +332,21 @@ class Compiler:
             raise NotImplementedError(f"{d.name} has {len(args.args)} parameters, at most {len(ARG_REGISTERS)} are supported")
         return [a.arg for a in args.args]
 
+    def assigned_names(self, stmts: list[stmt]) -> set[str]:
+        return {n.id for s in stmts for n in ast.walk(s)
+                if isinstance(n, Name) and isinstance(n.ctx, ast.Store)}
+
     def shrink(self, p: Module) -> FunProgram:
         definitions = [s for s in p.body if isinstance(s, ast.FunctionDef)]
         top_level = [s for s in p.body if not isinstance(s, ast.FunctionDef)]
         params = {d.name: self.function_params(d) for d in definitions}
         self.function_arity = {name: len(ps) for name, ps in params.items()}
-        defs = [FunDef(d.name, params[d.name], [self.shrink_stmt(s) for s in d.body]) for d in definitions]
-        main_body = [self.shrink_stmt(s) for s in top_level] + [ast.Return(ast.Constant(0))]
+        defs = []
+        for d in definitions:
+            self.local_names = set(params[d.name]) | self.assigned_names(d.body)
+            defs.append(FunDef(d.name, params[d.name], self.shrink_stmts(d.body)))
+        self.local_names = self.assigned_names(top_level)
+        main_body = self.shrink_stmts(top_level) + [ast.Return(ast.Constant(0))]
         shrunk = FunProgram(defs + [FunDef("main", [], main_body)])
         self.log("\nshrunk program:")
         self.log(shrunk)
@@ -376,6 +415,9 @@ class Compiler:
                     return (t, tmps_l + tmps_r + [(t, e)])
                 else:
                     return (e, tmps_l + tmps_r)
+            case ast.NamedExpr(target, value):
+                value2, tmps = self.rco_exp(value, False)
+                return (target, tmps + [(target, value2)])
             case ast.IfExp(test, body, orelse):
                 test2, test_tmps = self.rco_exp(test, False)
                 body2, body_tmps = self.rco_exp(body, False)
@@ -409,8 +451,8 @@ class Compiler:
             ):
                 simple_exp, temps = self.rco_exp(exp, True)
                 final_stmt = ast.Expr(ast.Call(func=Name('print'), args=[simple_exp]))
-            case ast.Expr(value=ast.Call() as call):
-                simple_exp, temps = self.rco_exp(call, False)
+            case ast.Expr(value=exp):
+                simple_exp, temps = self.rco_exp(exp, False)
                 final_stmt = ast.Expr(simple_exp)
             case ast.Return(value):
                 simple_exp, temps = self.rco_exp(value, False)
@@ -577,7 +619,7 @@ class Compiler:
     def explicate_def(self, d: FunDef) -> CFunDef:
         basic_blocks: dict[str, list[stmt]] = {}
         cont = self.explicate_stmts(d.body, [ast.Return(ast.Constant(0))], basic_blocks)
-        start = f"{d.name}_start"
+        start = f"{d.name}.start"
         basic_blocks[start] = cont
         basic_blocks = self.remove_unreachable_blocks(basic_blocks, start)
         self.basic_blocks = basic_blocks
@@ -666,7 +708,7 @@ class Compiler:
                 instructions.append(Jump(label))
             case ast.Return(value=exp):
                 instructions.extend(self.select_assign(Reg("rax"), exp))
-                instructions.append(Jump(f"{self.current_function}_conclusion"))
+                instructions.append(Jump(f"{self.current_function}.conclusion"))
             case ast.If(
                 test=ast.Compare(left, [cmpop], [right]),
                 body=[Goto(l1)],
@@ -762,8 +804,18 @@ class Compiler:
                     b = temp_var
                 instructions.append(Instr("cqto", []))
                 instructions.append(Instr("idivq", [b]))
-                if isinstance(op, ast.Mod):
-                    dest = Reg("rdx")
+                fix, rem = Reg("r11"), Reg("rdx")
+                instructions.append(movq(b, fix))
+                instructions.append(Instr("xorq", [rem, fix]))
+                instructions.append(Instr("sarq", [Immediate(63), fix]))
+                instructions.append(Instr("testq", [rem, rem]))
+                instructions.append(Instr("cmove", [rem, fix]))
+                if isinstance(op, ast.FloorDiv):
+                    instructions.append(Instr("addq", [fix, dest]))
+                else:
+                    instructions.append(Instr("andq", [b, fix]))
+                    instructions.append(Instr("addq", [fix, rem]))
+                    dest = rem
                 instructions.append(movq(dest, target))
             case ast.UnaryOp(
                 ast.USub(),
@@ -780,9 +832,7 @@ class Compiler:
                 ast.Not(),
                 (ast.Constant(value=int()) | Name()) as a
             ):
-                a = self.select_arg(a)
-                instructions.append(movq(a, target))
-                instructions.append(Instr("xorq", [Immediate(1), target]))
+                instructions.extend(self.select_compare(target, ast.Eq(), a, ast.Constant(0)))
             case _:
                 raise SyntaxError(f"Unsupported expression type when processing line: {exp}")
         return instructions
@@ -796,7 +846,7 @@ class Compiler:
     def select_def(self, d: CFunDef) -> X86Def:
         self.current_function = d.name
         blocks = {name: self.select_instr_body(block) for name, block in d.blocks.items()}
-        start = f"{d.name}_start"
+        start = f"{d.name}.start"
         blocks[start] = [movq(r, Variable(p)) for p, r in zip(d.params, ARG_REGISTERS)] + blocks[start]
         return X86Def(d.name, blocks)
 
@@ -931,8 +981,17 @@ class Compiler:
                 args=(Immediate(value as val) as arg1, arg2)
             ) if abs(val) >= 1 << 31:
                 instructions = []
-                instructions.append(movq(arg1, Reg("rax")))
-                instructions.append(Instr(instruction, (Reg("rax"), arg2)))
+                instructions.append(movq(arg1, Reg("r11")))
+                instructions.append(Instr(instruction, (Reg("r11"), arg2)))
+                return instructions
+            case Instr(
+                instr="imulq",
+                 args=(Immediate(value as val) as arg1, arg2, arg3)
+            ) if abs(val) >= 1 << 31:
+                instructions = [movq(arg1, Reg("r11"))]
+                if arg2 != arg3:
+                    instructions.append(movq(arg2, arg3))
+                instructions.append(Instr("imulq", (Reg("r11"), arg3)))
                 return instructions
             case Instr(instr="cmpq", args=(arg1, Immediate() as arg2)):
                 return [movq(arg2, Reg("rax")), Instr("cmpq", [arg1, Reg("rax")])]
@@ -978,8 +1037,8 @@ class Compiler:
         if alignment > 0:
             prelude.append(Instr("subq", [Immediate(alignment), Reg("rsp")]))
             conclusion = [Instr("addq", [Immediate(alignment), Reg("rsp")])] + conclusion
-        prelude.append(Jump(f"{p.name}_start"))
-        p.blocks = {p.name: prelude, **p.blocks, f"{p.name}_conclusion": conclusion}
+        prelude.append(Jump(f"{p.name}.start"))
+        p.blocks = {p.name: prelude, **p.blocks, f"{p.name}.conclusion": conclusion}
         self.log("\nfunction with prelude and conclusion:")
         self.log(p)
         return p
