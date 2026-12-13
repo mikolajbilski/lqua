@@ -13,6 +13,10 @@ import argparse
 LOG_FILE = "compiler.log"
 AVAILABLE_REG = 11
 
+FLAGS = {
+    "move-biasing": True,
+}
+
 ARG_REGISTERS = [Reg("rdi"), Reg("rsi"), Reg("rdx"), Reg("rcx"), Reg("r8"), Reg("r9")]
 
 color_to_register = {
@@ -58,6 +62,8 @@ class Compiler:
     write_set: dict[tuple[str, int], set[location]]
     live_before_block: dict[str, set[location]]
     interference_graph: UndirectedAdjList
+    move_graph: UndirectedAdjList
+    flags: dict[str, bool]
     vertex_colours: dict[location, int]
     used_callee: set[Reg]
     stack_var_count: int
@@ -212,12 +218,17 @@ class Compiler:
 
     def build_interference_graph(self, d: X86Def) -> None:
         self.interference_graph = UndirectedAdjList()
+        self.move_graph = UndirectedAdjList()
         for label, block in d.blocks.items():
             for i, ins in enumerate(block):
                 writes = self.write_set[(label, i)]
                 live_set = self.live_after[(label, i)].copy()
                 if isinstance(ins, Instr) and ins.instr == "movq":
                     live_set.discard(ins.args[0])
+                    src, dst = ins.args
+                    if self.flags["move-biasing"] and isinstance(src, (Variable, Reg)) \
+                            and isinstance(dst, (Variable, Reg)) and src != dst:
+                        self.move_graph.add_edge(src, dst)
                 for d in writes:
                     self.interference_graph.add_vertex(d)
                     for v in live_set:
@@ -225,6 +236,8 @@ class Compiler:
                             self.interference_graph.add_edge(d, v)
         self.log("interference graph edges:")
         self.log(self.interference_graph.edges())
+        self.log("move graph edges:")
+        self.log(self.move_graph.edges())
 
     def eval_comparison(self, cmp: ast.cmpop, left: int, right: int) -> bool:
         match cmp:
@@ -890,13 +903,21 @@ class Compiler:
         self.log(p)
         return p
 
+    def has_move_colour(self, v: Variable, forbidden: set[int]) -> bool:
+        for m in self.move_graph.adjacent(v):
+            colour = self.vertex_colours.get(m)
+            if colour is not None and colour >= 0 and colour not in forbidden \
+                    and (colour < self.reg_count or isinstance(m, Variable)):
+                return True
+        return False
+
     def colour_interference_graph(self) -> None:
         self.vertex_colours = {}
         self.used_callee = set()
         self.stack_var_count = 0
         for (key, val) in color_to_register.items():
             self.vertex_colours[val] = key
-        vars_left = {x for x in self.interference_graph.vertices() if isinstance(x, Variable)}
+        vars_left = sorted((x for x in self.interference_graph.vertices() if isinstance(x, Variable)), key=str)
         forbidden_colours: dict[Variable, set[int]] = {}
         for v in vars_left:
             forbidden_colours[v] = set()
@@ -905,29 +926,33 @@ class Compiler:
                 if n in self.vertex_colours.keys():
                     forbidden_colours[v].add(self.vertex_colours[n])
         while len(forbidden_colours.items()) > 0:
-            v: Variable
-            max_found = -1
-            for (key, val) in forbidden_colours.items():
-                if len(val) > max_found:
-                    max_found = len(val)
-                    v = key
-            done = False
-            for i in range(self.reg_count):
-                if i not in forbidden_colours[v]:
-                    self.vertex_colours[v] = i
-                    if color_to_register[i] in callee_saved:
-                        self.used_callee.add(color_to_register[i])
-                    done = True
-                    break
-            if not done:
+            v = max(forbidden_colours,
+                    key=lambda u: (len(forbidden_colours[u]), self.has_move_colour(u, forbidden_colours[u])))
+            move_colours = {self.vertex_colours[m] for m in self.move_graph.adjacent(v)
+                            if m in self.vertex_colours}
+            free = [i for i in range(self.reg_count) if i not in forbidden_colours[v]]
+            if free:
+                biased = [i for i in free if i in move_colours]
+                i = biased[0] if biased else free[0]
+                self.vertex_colours[v] = i
+                if color_to_register[i] in callee_saved:
+                    self.used_callee.add(color_to_register[i])
+            else:
                 taken_slots = {
                     self.vertex_colours[n]
                     for n in self.interference_graph.adjacent(v)
                     if isinstance(n, Variable) and n in self.vertex_colours
                 }
-                i = self.reg_count
-                while i in taken_slots:
-                    i += 1
+                biased = sorted(self.vertex_colours[m] for m in self.move_graph.adjacent(v)
+                                if isinstance(m, Variable) and m in self.vertex_colours
+                                and self.vertex_colours[m] >= self.reg_count
+                                and self.vertex_colours[m] not in taken_slots)
+                if biased:
+                    i = biased[0]
+                else:
+                    i = self.reg_count
+                    while i in taken_slots:
+                        i += 1
                 self.vertex_colours[v] = i
                 stack_slot_no = i - self.reg_count + 1
                 self.stack_var_count = max(stack_slot_no, self.stack_var_count)
@@ -1101,7 +1126,8 @@ class Compiler:
                 self.log_file.close()
         return program
 
-    def __init__(self, debug=False, registers=AVAILABLE_REG):
+    def __init__(self, debug=False, registers=AVAILABLE_REG, flags=None):
+        self.flags = {**FLAGS, **(flags or {})}
         self.var_count = 0
         self.var_suffix = 0
         self.block_suffix = 0
@@ -1130,13 +1156,17 @@ def main():
     parser.add_argument("input_file")
     parser.add_argument("--debug", type=bool, default=False)
     parser.add_argument("--registers", type=int, default=AVAILABLE_REG)
+    for name, default in FLAGS.items():
+        parser.add_argument(f"--f{name}", dest=name, action="store_true", default=default)
+        parser.add_argument(f"--fno-{name}", dest=name, action="store_false")
     args = parser.parse_args()
     input_file = args.input_file
     debug = args.debug
     registers = args.registers
-    
+    flags = {name: getattr(args, name) for name in FLAGS}
+
     source_code = read_input_file(input_file)
-    compiler = Compiler(debug, registers)
+    compiler = Compiler(debug, registers, flags)
     compiled = compiler.compile(source_code)
     print(compiled)
 
