@@ -2,7 +2,7 @@
 # See EOC-LICENSE for details
 import ast
 from ast import (expr, stmt, Module, Name)
-from x86_ast import (Jump, JumpIf, X86Program, X86Def, instr, arg, Variable, Instr, Immediate, movq, Reg, Callq, Deref, pushreg, popreg, location, ByteReg)
+from x86_ast import (Jump, JumpIf, X86Program, X86Def, instr, arg, Variable, Instr, Immediate, movq, Reg, Callq, Deref, pushreg, popreg, location, ByteReg, TailJump)
 from cif import Begin, Goto
 from cfun import FunDef, FunProgram, CFunDef, CFunProgram
 from graph import UndirectedAdjList
@@ -15,6 +15,7 @@ AVAILABLE_REG = 11
 
 FLAGS = {
     "move-biasing": True,
+    "tail-calls": True,
 }
 
 ARG_REGISTERS = [Reg("rdi"), Reg("rsi"), Reg("rdx"), Reg("rcx"), Reg("r8"), Reg("r9")]
@@ -161,6 +162,8 @@ class Compiler:
                 arg_regs = [Reg("rdi"), Reg("rsi"), Reg("rdx"), Reg("rcx"), Reg("r8"), Reg("r9")]
                 reads.update(arg_regs[:args])
                 writes.update(caller_saved)
+            case TailJump(arity=args):
+                reads.update(ARG_REGISTERS[:args])
         reads = {x for x in reads if isinstance(x, location)}
         writes = {x for x in writes if isinstance(x, location)}
         return (reads, writes)
@@ -719,6 +722,10 @@ class Compiler:
         match s:
             case Goto(label):
                 instructions.append(Jump(label))
+            case ast.Return(value=ast.Call(func=Name(f), args=args)) \
+                    if self.flags["tail-calls"] and f in self.function_arity:
+                instructions.extend(movq(self.select_arg(a), r) for a, r in zip(args, ARG_REGISTERS))
+                instructions.append(TailJump(f, len(args)))
             case ast.Return(value=exp):
                 instructions.extend(self.select_assign(Reg("rax"), exp))
                 instructions.append(Jump(f"{self.current_function}.conclusion"))
@@ -1044,6 +1051,16 @@ class Compiler:
     def round_up_to_even(self, num: int) -> int:
         return num if num % 2 == 0 else num + 1
 
+    def expand_tail_jumps(self, block: list[instr], pop_frame: list[instr]) -> list[instr]:
+        result = []
+        for ins in block:
+            if isinstance(ins, TailJump):
+                result.extend(pop_frame)
+                result.append(Jump(ins.func))
+            else:
+                result.append(ins)
+        return result
+
     def prelude_and_conclusion(self, p: X86Def) -> X86Def:
         callee_used_count = len(self.used_callee)
         alignment = 8 * (self.round_up_to_even(callee_used_count + self.stack_var_count) - callee_used_count)
@@ -1063,6 +1080,7 @@ class Compiler:
             prelude.append(Instr("subq", [Immediate(alignment), Reg("rsp")]))
             conclusion = [Instr("addq", [Immediate(alignment), Reg("rsp")])] + conclusion
         prelude.append(Jump(f"{p.name}.start"))
+        p.blocks = {label: self.expand_tail_jumps(block, conclusion[:-1]) for label, block in p.blocks.items()}
         p.blocks = {p.name: prelude, **p.blocks, f"{p.name}.conclusion": conclusion}
         self.log("\nfunction with prelude and conclusion:")
         self.log(p)
