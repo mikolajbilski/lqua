@@ -2,11 +2,13 @@
 # See EOC-LICENSE for details
 import ast
 from ast import (expr, stmt, Module, Name)
-from x86_ast import (Jump, JumpIf, X86Program, X86Def, instr, arg, Variable, Instr, Immediate, movq, Reg, Callq, Deref, pushreg, popreg, location, ByteReg, TailJump)
+from x86_ast import (Jump, JumpIf, X86Program, X86Def, instr, arg, Variable, Instr, Immediate, movq, Reg, Callq, Deref, pushreg, popreg, location, ByteReg, TailJump,
+                     IndirectCallq, IndirectJump, Global)
 from cif import Begin, Goto
 from cfun import FunDef, FunProgram, CFunDef, CFunProgram
 from graph import UndirectedAdjList
 from collections import deque
+from dataclasses import dataclass
 import sys
 import argparse
 
@@ -53,6 +55,16 @@ Binding = tuple[Name, expr]
 Temporaries = list[Binding]
 
 
+@dataclass
+class FunRef(expr):
+    __match_args__ = ("name", "arity")
+    name: str
+    arity: int
+
+    def __str__(self):
+        return "{" + self.name + "}"
+
+
 class Compiler:
     var_count: int
     var_suffix: int
@@ -88,7 +100,7 @@ class Compiler:
         writes = set()
         match i:
             case Instr(
-                instr=("movq"),
+                instr=("movq" | "leaq"),
                 args=(arg() as s, arg() as d)
             ):
                 reads.update([s])
@@ -162,8 +174,11 @@ class Compiler:
                 arg_regs = [Reg("rdi"), Reg("rsi"), Reg("rdx"), Reg("rcx"), Reg("r8"), Reg("r9")]
                 reads.update(arg_regs[:args])
                 writes.update(caller_saved)
-            case TailJump(arity=args):
-                reads.update(ARG_REGISTERS[:args])
+            case IndirectCallq(func, args):
+                reads.update(ARG_REGISTERS[:args] + [func])
+                writes.update(caller_saved)
+            case TailJump(func, args):
+                reads.update(ARG_REGISTERS[:args] + [func])
         reads = {x for x in reads if isinstance(x, location)}
         writes = {x for x in writes if isinstance(x, location)}
         return (reads, writes)
@@ -263,12 +278,16 @@ class Compiler:
         match e:
             case ast.Call(func=Name('input_int'), args=[]):
                 return e
-            case ast.Call(func=Name(f), args=args) if f in self.function_arity and f not in self.local_names:
+            case ast.Call(func=Name(f), args=args) if self.is_function(f):
                 if len(args) != self.function_arity[f]:
                     raise ValueError(f"{f}() takes {self.function_arity[f]} argument(s), {len(args)} given")
-                return ast.Call(Name(f), [self.shrink_exp(a) for a in args], [])
-            case Name(f) if f in self.function_arity and f not in self.local_names:
-                raise NotImplementedError(f"{f} is a function and cannot be used as a value")
+                return ast.Call(FunRef(f, len(args)), [self.shrink_exp(a) for a in args], [])
+            case ast.Call(func, args):
+                return ast.Call(self.shrink_exp(func), [self.shrink_exp(a) for a in args], [])
+            case Name(f) if self.is_function(f):
+                return FunRef(f, self.function_arity[f])
+            case Name(x) if x not in self.local_names:
+                raise NameError(f"name {x} is not defined")
             case ast.Constant() | Name():
                 return e
             case ast.BinOp(a, op, b):
@@ -303,6 +322,9 @@ class Compiler:
                 return result
             case _:
                 raise SyntaxError(f"Unsupported expression type in shrink: {e}")
+
+    def is_function(self, name: str) -> bool:
+        return name in self.function_arity and name not in self.local_names
 
     def is_bool(self, e: expr) -> bool:
         match e:
@@ -384,9 +406,16 @@ class Compiler:
                 return (atm, [])
             case Name() as atm:
                 return (atm, [])
-            case ast.Call(func=Name() as func, args=args):
-                new_args = []
+            case FunRef() as ref:
+                if need_atomic:
+                    t = self._generate_unique_var()
+                    return (t, [(t, ref)])
+                return (ref, [])
+            case ast.Call(func, args=args):
                 tmps = []
+                if not isinstance(func, (FunRef, Name)):
+                    func, tmps = self.rco_exp(func, True)
+                new_args = []
                 for a in args:
                     a2, tmps_a = self.rco_exp(a, True)
                     new_args.append(a2)
@@ -712,9 +741,13 @@ class Compiler:
             Instr("movzbq", [al, target]),
         ]
 
-    def select_call(self, f: str, args: list[expr]) -> list[instr]:
+    def select_call(self, func: expr, args: list[expr]) -> list[instr]:
         instructions = [movq(self.select_arg(a), r) for a, r in zip(args, ARG_REGISTERS)]
-        instructions.append(Callq(f, len(args)))
+        match func:
+            case FunRef(f) | Name("input_int" as f):
+                instructions.append(Callq(f, len(args)))
+            case _:
+                instructions.append(IndirectCallq(self.select_arg(func), len(args)))
         return instructions
 
     def select_stmt(self, s: stmt) -> list[instr]:
@@ -722,10 +755,11 @@ class Compiler:
         match s:
             case Goto(label):
                 instructions.append(Jump(label))
-            case ast.Return(value=ast.Call(func=Name(f), args=args)) \
-                    if self.flags["tail-calls"] and f in self.function_arity:
+            case ast.Return(value=ast.Call(func=(FunRef() | Name()) as func, args=args)) \
+                    if self.flags["tail-calls"] and not (isinstance(func, Name) and func.id == "input_int"):
                 instructions.extend(movq(self.select_arg(a), r) for a, r in zip(args, ARG_REGISTERS))
-                instructions.append(TailJump(f, len(args)))
+                target = func.name if isinstance(func, FunRef) else self.select_arg(func)
+                instructions.append(TailJump(target, len(args)))
             case ast.Return(value=exp):
                 instructions.extend(self.select_assign(Reg("rax"), exp))
                 instructions.append(Jump(f"{self.current_function}.conclusion"))
@@ -748,8 +782,8 @@ class Compiler:
                 printed = self.select_arg(atm)
                 instructions.append(movq(printed, Reg("rdi")))
                 instructions.append(Callq("print_int", 1))
-            case ast.Expr(value=ast.Call(func=Name(f), args=args)):
-                instructions.extend(self.select_call(f, args))
+            case ast.Expr(value=ast.Call(func, args)):
+                instructions.extend(self.select_call(func, args))
             case ast.Assign(
                 targets=[Name() as target],
                 value=exp
@@ -766,9 +800,11 @@ class Compiler:
             case (ast.Constant(value=int()) | Name()) as a:
                 a = self.select_arg(a)
                 instructions.append(movq(a, target))
-            case ast.Call(func=Name(f), args=args):
-                instructions.extend(self.select_call(f, args))
+            case ast.Call(func, args):
+                instructions.extend(self.select_call(func, args))
                 instructions.append(movq(dest, target))
+            case FunRef(f):
+                instructions.append(Instr("leaq", [Global(f), target]))
             case ast.BinOp(
                 (ast.Constant(value=int()) | Name()) as a,
                 (ast.Add() | ast.Sub()) as op,
@@ -891,6 +927,11 @@ class Compiler:
 
     def assign_homes_instr(self, i: instr,
                            home: dict[Variable, arg]) -> instr:
+        match i:
+            case IndirectCallq(func, args):
+                return IndirectCallq(self.assign_homes_arg(func, home), args)
+            case TailJump(func, args):
+                return TailJump(self.assign_homes_arg(func, home), args)
         if not isinstance(i, Instr):
             return i
         new_args = []
@@ -1029,6 +1070,10 @@ class Compiler:
                 return [movq(arg2, Reg("rax")), Instr("cmpq", [arg1, Reg("rax")])]
             case Instr(instr="movzbq", args=(arg1, Deref() as arg2)):
                 return [Instr("movzbq", [arg1, Reg("rax")]), movq(Reg("rax"), arg2)]
+            case Instr(instr="leaq", args=(arg1, Deref() as arg2)):
+                return [Instr("leaq", [arg1, Reg("rax")]), movq(Reg("rax"), arg2)]
+            case TailJump(func, args) if not isinstance(func, str) and func != Reg("rax"):
+                return [movq(func, Reg("rax")), TailJump(Reg("rax"), args)]
             case _:
                 return [i]
 
@@ -1056,7 +1101,7 @@ class Compiler:
         for ins in block:
             if isinstance(ins, TailJump):
                 result.extend(pop_frame)
-                result.append(Jump(ins.func))
+                result.append(Jump(ins.func) if isinstance(ins.func, str) else IndirectJump(ins.func))
             else:
                 result.append(ins)
         return result
