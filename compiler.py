@@ -23,6 +23,7 @@ MAX_TUPLE_LENGTH_MASK = 63
 FLAGS = {
     "move-biasing": True,
     "tail-calls": True,
+    "lcse": True,
 }
 
 ARG_REGISTERS = [Reg("rdi"), Reg("rsi"), Reg("rdx"), Reg("rcx"), Reg("r8"), Reg("r9")]
@@ -785,6 +786,83 @@ class Compiler:
         return prog
 
     ############################################################################
+    # Local Common Subexpression Elimination
+    ############################################################################
+
+    def mirror_cmp(self, cmp: ast.cmpop) -> ast.cmpop:
+        match cmp:
+            case ast.Lt():
+                return ast.Gt()
+            case ast.Gt():
+                return ast.Lt()
+            case ast.LtE():
+                return ast.GtE()
+            case ast.GtE():
+                return ast.LtE()
+            case _:
+                return cmp
+
+    def cse_key(self, e: expr) -> tuple | None:
+        match e:
+            case Name(x):
+                return ("var", x)
+            case ast.Constant(value):
+                return ("const", type(value).__name__, value)
+            case ast.BinOp(a, op, b):
+                left, right = self.cse_key(a), self.cse_key(b)
+                if isinstance(op, (ast.Add, ast.Mult)) and right < left:
+                    left, right = right, left
+                return ("binop", type(op).__name__, left, right)
+            case ast.UnaryOp(op, a):
+                operand = self.cse_key(a)
+                return None if operand is None else ("unop", type(op).__name__, operand)
+            case ast.Compare(a, [op], [b]):
+                left, right = self.cse_key(a), self.cse_key(b)
+                if right < left:
+                    left, right, op = right, left, self.mirror_cmp(op)
+                return ("compare", type(op).__name__, left, right)
+            case ast.Subscript(t, ast.Constant(i), ast.Load()):
+                return ("subscript", self.cse_key(t), i)
+            case ast.Call(func=Name('len'), args=[t]):
+                return ("len", self.cse_key(t))
+            case _:
+                return None
+
+    def key_vars(self, key: tuple) -> set[str]:
+        if key[0] == "var":
+            return {key[1]}
+        return set().union(*(self.key_vars(k) for k in key[1:] if isinstance(k, tuple)))
+
+    def lcse_block(self, block: list[stmt]) -> list[stmt]:
+        available: dict[tuple, Name] = {}
+        result = []
+        for s in block:
+            match s:
+                case ast.Assign(targets=[Name(x) as target], value=e):
+                    key = None if isinstance(e, (Name, ast.Constant)) else self.cse_key(e)
+                    if key in available:
+                        e = available[key]
+                    available = {k: v for k, v in available.items() if v.id != x and x not in self.key_vars(k)}
+                    if key is not None and x not in self.key_vars(key):
+                        available[key] = target
+                    result.append(ast.Assign(targets=[target], value=e))
+                case ast.Assign(targets=[ast.Subscript(Name(t), _, ast.Store())]):
+                    available = {k: v for k, v in available.items() if t not in self.key_vars(k)}
+                    result.append(s)
+                case ast.Return(e) if self.cse_key(e) in available:
+                    result.append(ast.Return(available[self.cse_key(e)]))
+                case _:
+                    result.append(s)
+        return result
+
+    def lcse(self, p: CFunProgram) -> CFunProgram:
+        prog = CFunProgram([CFunDef(d.name, d.params, {label: self.lcse_block(block) for label, block in d.blocks.items()})
+                            for d in p.defs])
+        self.log("\nafter lcse:")
+        self.log(prog)
+        return prog
+
+    ############################################################################
     # Select Instructions
     ############################################################################
 
@@ -1262,7 +1340,7 @@ class Compiler:
             popreg("rbp"),
             Instr('retq', [])
         ]
-        for calee in self.used_callee:
+        for calee in sorted(self.used_callee, key=str):
             prelude.append(Instr("pushq", [calee]))
             conclusion = [Instr("popq", [calee])] + conclusion
         if alignment > 0:
@@ -1324,6 +1402,8 @@ class Compiler:
             exposed = self.expose_allocation(shrunk)
             simplified = self.remove_complex_operands(exposed)
             c_program = self.explicate_control(simplified)
+            if self.flags["lcse"]:
+                c_program = self.lcse(c_program)
             finished = []
             for d in self.select_instructions(c_program):
                 self.current_function = d.name
