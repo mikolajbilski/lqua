@@ -147,6 +147,11 @@ class Compiler:
                 reads.update([s, d])
                 writes.update([d])
             case Instr(
+                instr=("pushq"),
+                args=(arg() as s,)
+            ):
+                reads.update([s])
+            case Instr(
                 instr=("testq"),
                 args=(arg() as s1, arg() as s2)
             ):
@@ -366,8 +371,6 @@ class Compiler:
         args = d.args
         if args.defaults or args.vararg or args.kwarg or args.kwonlyargs:
             raise NotImplementedError(f"{d.name}: only plain positional parameters are supported")
-        if len(args.args) > len(ARG_REGISTERS):
-            raise NotImplementedError(f"{d.name} has {len(args.args)} parameters, at most {len(ARG_REGISTERS)} are supported")
         return [a.arg for a in args.args]
 
     def assigned_names(self, stmts: list[stmt]) -> set[str]:
@@ -743,11 +746,19 @@ class Compiler:
 
     def select_call(self, func: expr, args: list[expr]) -> list[instr]:
         instructions = [movq(self.select_arg(a), r) for a, r in zip(args, ARG_REGISTERS)]
+        stack_args = args[len(ARG_REGISTERS):]
+        padding = 8 * (len(stack_args) % 2)
+        if padding:
+            instructions.append(Instr("subq", [Immediate(padding), Reg("rsp")]))
+        for a in reversed(stack_args):
+            instructions.append(Instr("pushq", [self.select_arg(a)]))
         match func:
             case FunRef(f) | Name("input_int" as f):
                 instructions.append(Callq(f, len(args)))
             case _:
                 instructions.append(IndirectCallq(self.select_arg(func), len(args)))
+        if stack_args:
+            instructions.append(Instr("addq", [Immediate(8 * len(stack_args) + padding), Reg("rsp")]))
         return instructions
 
     def select_stmt(self, s: stmt) -> list[instr]:
@@ -756,7 +767,8 @@ class Compiler:
             case Goto(label):
                 instructions.append(Jump(label))
             case ast.Return(value=ast.Call(func=(FunRef() | Name()) as func, args=args)) \
-                    if self.flags["tail-calls"] and not (isinstance(func, Name) and func.id == "input_int"):
+                    if self.flags["tail-calls"] and len(args) <= len(ARG_REGISTERS) \
+                    and not (isinstance(func, Name) and func.id == "input_int"):
                 instructions.extend(movq(self.select_arg(a), r) for a, r in zip(args, ARG_REGISTERS))
                 target = func.name if isinstance(func, FunRef) else self.select_arg(func)
                 instructions.append(TailJump(target, len(args)))
@@ -903,7 +915,10 @@ class Compiler:
         self.current_function = d.name
         blocks = {name: self.select_instr_body(block) for name, block in d.blocks.items()}
         start = f"{d.name}.start"
-        blocks[start] = [movq(r, Variable(p)) for p, r in zip(d.params, ARG_REGISTERS)] + blocks[start]
+        from_registers = [movq(r, Variable(p)) for p, r in zip(d.params, ARG_REGISTERS)]
+        from_stack = [movq(Deref("rbp", 16 + 8 * i), Variable(p))
+                      for i, p in enumerate(d.params[len(ARG_REGISTERS):])]
+        blocks[start] = from_registers + from_stack + blocks[start]
         return X86Def(d.name, blocks)
 
     def select_instructions(self, p: CFunProgram) -> list[X86Def]:
@@ -1066,6 +1081,8 @@ class Compiler:
                     instructions.append(movq(arg2, arg3))
                 instructions.append(Instr("imulq", (Reg("r11"), arg3)))
                 return instructions
+            case Instr(instr="pushq", args=(Immediate(value as val) as arg1,)) if abs(val) >= 1 << 31:
+                return [movq(arg1, Reg("r11")), Instr("pushq", [Reg("r11")])]
             case Instr(instr="cmpq", args=(arg1, Immediate() as arg2)):
                 return [movq(arg2, Reg("rax")), Instr("cmpq", [arg1, Reg("rax")])]
             case Instr(instr="movzbq", args=(arg1, Deref() as arg2)):
