@@ -1,0 +1,16 @@
+def double(x: int) -> int:
+    return 2 * x
+
+def square(x: int) -> int:
+    return x * x
+
+def pick(n: int) -> Callable[[int], int]:
+    return double if n > 0 else square
+
+def twice(f: Callable[[int], int], x: int) -> int:
+    return f(f(x))
+
+f = pick(input_int())
+print(f(5))
+print(twice(f, 3))
+print(twice(pick(0), 3))

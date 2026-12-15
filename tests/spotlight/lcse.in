@@ -1,0 +1,6 @@
+def f(a: int, b: int) -> int:
+    print(a + b)
+    print(a + b)
+    return a + b
+
+print(f(input_int(), 2))

@@ -1,0 +1,6 @@
+def total(n: int, acc: int) -> int:
+    if n == 0:
+        return acc
+    return total(n - 1, acc + n)
+
+print(total(input_int(), 0))
