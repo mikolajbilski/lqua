@@ -6,6 +6,7 @@ from x86_ast import (Jump, JumpIf, X86Program, X86Def, instr, arg, Variable, Ins
                      IndirectCallq, IndirectJump, Global)
 from cif import Begin, Goto
 from cfun import FunDef, FunProgram, CFunDef, CFunProgram
+from cvec import Allocate
 from graph import UndirectedAdjList
 from collections import deque
 from dataclasses import dataclass
@@ -14,6 +15,10 @@ import argparse
 
 LOG_FILE = "compiler.log"
 AVAILABLE_REG = 11
+ROOTSTACK_SIZE = 1 << 16
+HEAP_SIZE = 1 << 24
+MAX_TUPLE_LENGTH = 50
+MAX_TUPLE_LENGTH_MASK = 63
 
 FLAGS = {
     "move-biasing": True,
@@ -77,6 +82,7 @@ class Compiler:
     interference_graph: UndirectedAdjList
     move_graph: UndirectedAdjList
     flags: dict[str, bool]
+    uses_heap: bool
     vertex_colours: dict[location, int]
     used_callee: set[Reg]
     stack_var_count: int
@@ -283,6 +289,8 @@ class Compiler:
         match e:
             case ast.Call(func=Name('input_int'), args=[]):
                 return e
+            case ast.Call(func=Name('len'), args=[t]) if 'len' not in self.local_names:
+                return ast.Call(Name('len'), [self.shrink_exp(t)], [])
             case ast.Call(func=Name(f), args=args) if self.is_function(f):
                 if len(args) != self.function_arity[f]:
                     raise ValueError(f"{f}() takes {self.function_arity[f]} argument(s), {len(args)} given")
@@ -307,6 +315,14 @@ class Compiler:
                 return ast.Compare(left_shrunk, [op], [right_shrunk])
             case ast.IfExp(test, body, orelse):
                 return ast.IfExp(self.shrink_exp(test), self.shrink_exp(body), self.shrink_exp(orelse))
+            case ast.Tuple(elts, ast.Load()):
+                if len(elts) > MAX_TUPLE_LENGTH:
+                    raise NotImplementedError(f"a tuple can have at most {MAX_TUPLE_LENGTH} elements")
+                return ast.Tuple([self.shrink_exp(x) for x in elts], ast.Load())
+            case ast.Subscript(t, ast.Constant(value=int() as i), ast.Load()) if not isinstance(i, bool) and i >= 0:
+                return ast.Subscript(self.shrink_exp(t), ast.Constant(i), ast.Load())
+            case ast.Subscript():
+                raise NotImplementedError("a tuple index must be a non-negative integer literal")
             case ast.BoolOp(ast.And(), values):
                 shrunk = [self.shrink_exp(v) for v in values]
                 result = shrunk[-1]
@@ -364,6 +380,10 @@ class Compiler:
                                  )
             case ast.Return(value):
                 return ast.Return(self.shrink_exp(value))
+            case ast.Assign(targets=[ast.Subscript()]):
+                raise NotImplementedError("tuples are immutable: assigning to an element is not supported")
+            case ast.Assign(targets=[ast.Tuple()]):
+                raise NotImplementedError("tuple unpacking is not supported")
             case _:
                 raise SyntaxError(f"Unsupported statement type in shrink: {s}")
 
@@ -394,6 +414,65 @@ class Compiler:
         return shrunk
 
     ############################################################################
+    # Expose Allocation
+    ############################################################################
+
+    def expose_exp(self, e: expr) -> expr:
+        match e:
+            case ast.Tuple(elts):
+                self.uses_heap = True
+                body = []
+                elements = []
+                for x in elts:
+                    t = self._generate_unique_var()
+                    body.append(ast.Assign(targets=[t], value=self.expose_exp(x)))
+                    elements.append(t)
+                v = self._generate_unique_var()
+                body.append(ast.Assign(targets=[v], value=Allocate(len(elts))))
+                for i, t in enumerate(elements):
+                    body.append(ast.Assign(targets=[ast.Subscript(v, ast.Constant(i), ast.Store())], value=t))
+                return Begin(body, v)
+            case ast.BinOp(a, op, b):
+                return ast.BinOp(self.expose_exp(a), op, self.expose_exp(b))
+            case ast.UnaryOp(op, a):
+                return ast.UnaryOp(op, self.expose_exp(a))
+            case ast.Compare(left, [op], [right]):
+                return ast.Compare(self.expose_exp(left), [op], [self.expose_exp(right)])
+            case ast.IfExp(test, body, orelse):
+                return ast.IfExp(self.expose_exp(test), self.expose_exp(body), self.expose_exp(orelse))
+            case ast.Call(func, args):
+                return ast.Call(self.expose_exp(func), [self.expose_exp(a) for a in args], [])
+            case ast.NamedExpr(target, value):
+                return ast.NamedExpr(target, self.expose_exp(value))
+            case ast.Subscript(t, index, ctx):
+                return ast.Subscript(self.expose_exp(t), index, ctx)
+            case _:
+                return e
+
+    def expose_stmt(self, s: stmt) -> stmt:
+        match s:
+            case ast.Assign(targets=[target], value=exp):
+                return ast.Assign(targets=[target], value=self.expose_exp(exp))
+            case ast.Expr(value=exp):
+                return ast.Expr(self.expose_exp(exp))
+            case ast.If(test, body, orelse):
+                return ast.If(self.expose_exp(test), [self.expose_stmt(s) for s in body],
+                               [self.expose_stmt(s) for s in orelse])
+            case ast.While(test, body, []):
+                return ast.While(self.expose_exp(test), [self.expose_stmt(s) for s in body], [])
+            case ast.Return(value):
+                return ast.Return(self.expose_exp(value))
+            case _:
+                raise SyntaxError(f"Unsupported statement type in expose_allocation: {s}")
+
+    def expose_allocation(self, p: FunProgram) -> FunProgram:
+        self.uses_heap = False
+        exposed = FunProgram([FunDef(d.name, d.params, [self.expose_stmt(s) for s in d.body]) for d in p.defs])
+        self.log("\nexposed allocation:")
+        self.log(exposed)
+        return exposed    
+
+    ############################################################################
     # Remove Complex Operands
     ############################################################################
 
@@ -409,6 +488,25 @@ class Compiler:
                 return (atm, [])
             case Name() as atm:
                 return (atm, [])
+            case Begin(body, result):
+                result2, tmps = self.rco_exp(result, False)
+                e = Begin(self.rco_stmts(body) + [ast.Assign(targets=[n], value=v) for n, v in tmps], result2)
+                if need_atomic:
+                    t = self._generate_unique_var()
+                    return (t, [(t, e)])
+                return (e, [])
+            case Allocate() as alloc:
+                if need_atomic:
+                    t = self._generate_unique_var()
+                    return (t, [(t, alloc)])
+                return (alloc, [])
+            case ast.Subscript(t, index, ast.Load()):
+                t2, tmps = self.rco_exp(t, True)
+                e = ast.Subscript(t2, index, ast.Load())
+                if need_atomic:
+                    t = self._generate_unique_var()
+                    return (t, tmps + [(t, e)])
+                return (e, tmps)
             case FunRef() as ref:
                 if need_atomic:
                     t = self._generate_unique_var()
@@ -491,6 +589,11 @@ class Compiler:
             ):
                 simple_exp, temps = self.rco_exp(exp, False)
                 final_stmt = ast.Assign(targets=[target], value=simple_exp)
+            case ast.Assign(targets=[ast.Subscript(t, index, ast.Store())], value=exp):
+                t2, tuple_temps = self.rco_exp(t, True)
+                simple_exp, temps = self.rco_exp(exp, True)
+                temps = tuple_temps + temps
+                final_stmt = ast.Assign(targets=[ast.Subscript(t2, index, ast.Store())], value=simple_exp)
             case ast.Expr(
                 value=ast.Call(
                     func=Name('print'),
@@ -550,6 +653,8 @@ class Compiler:
             case Begin(body, result):
                 cont2 = self.explicate_effect(result, cont, basic_blocks)
                 return self.explicate_stmts(body, cont2, basic_blocks)
+            case ast.Call(func=Name('len')):
+                return cont
             case ast.Call():
                 return [ast.Expr(e)] + cont
             case ast.IfExp(test, body, orelse):
@@ -714,6 +819,10 @@ class Compiler:
                 return "g"
             case ast.GtE():
                 return "ge"
+            case ast.Is():
+                return "e"
+            case ast.IsNot():
+                return "ne"
             case _:
                 raise SyntaxError(f"Unsupported comparison operator: {cmp}")
 
@@ -731,6 +840,10 @@ class Compiler:
                 return ast.LtE()
             case ast.LtE():
                 return ast.Gt()
+            case ast.Is():
+                return ast.IsNot()
+            case ast.IsNot():
+                return ast.Is()
             case _:
                 raise SyntaxError(f"Unsupported comparison operator: {cmp}")
 
@@ -768,7 +881,7 @@ class Compiler:
                 instructions.append(Jump(label))
             case ast.Return(value=ast.Call(func=(FunRef() | Name()) as func, args=args)) \
                     if self.flags["tail-calls"] and len(args) <= len(ARG_REGISTERS) \
-                    and not (isinstance(func, Name) and func.id == "input_int"):
+                    and not (isinstance(func, Name) and func.id in ("input_int", "len")):
                 instructions.extend(movq(self.select_arg(a), r) for a, r in zip(args, ARG_REGISTERS))
                 target = func.name if isinstance(func, FunRef) else self.select_arg(func)
                 instructions.append(TailJump(target, len(args)))
@@ -801,6 +914,9 @@ class Compiler:
                 value=exp
             ):
                 instructions.extend(self.select_assign(self.select_arg(target), exp))
+            case ast.Assign(targets=[ast.Subscript(t, ast.Constant(i), ast.Store())], value=atm):
+                instructions.append(movq(self.select_arg(t), Reg("r11")))
+                instructions.append(movq(self.select_arg(atm), Deref("r11", 8 * (i + 1))))
             case _:
                 raise SyntaxError(f"Unsupported statement type when processing line: {str(s)}")
         return instructions
@@ -812,9 +928,22 @@ class Compiler:
             case (ast.Constant(value=int()) | Name()) as a:
                 a = self.select_arg(a)
                 instructions.append(movq(a, target))
+            case ast.Call(func=Name('len'), args=[t]):
+                instructions.append(movq(self.select_arg(t), Reg("r11")))
+                instructions.append(movq(Deref("r11", 0), target))
+                instructions.append(Instr("sarq", [Immediate(1), target]))
+                instructions.append(Instr("andq", [Immediate(MAX_TUPLE_LENGTH_MASK), target]))
             case ast.Call(func, args):
                 instructions.extend(self.select_call(func, args))
                 instructions.append(movq(dest, target))
+            case Allocate(n):
+                instructions.append(movq(Global("free_ptr"), Reg("r11")))
+                instructions.append(Instr("addq", [Immediate(8 * (n + 1)), Global("free_ptr")]))
+                instructions.append(movq(Immediate(1 | (n << 1)), Deref("r11", 0)))
+                instructions.append(movq(Reg("r11"), target))
+            case ast.Subscript(t, ast.Constant(i), ast.Load()):
+                instructions.append(movq(self.select_arg(t), Reg("r11")))
+                instructions.append(movq(Deref("r11", 8 * (i + 1)), target))
             case FunRef(f):
                 instructions.append(Instr("leaq", [Global(f), target]))
             case ast.BinOp(
@@ -1068,10 +1197,8 @@ class Compiler:
                 instr=("movq" | "addq" | "subq" | "cmpq") as instruction,
                 args=(Immediate(value as val) as arg1, arg2)
             ) if abs(val) >= 1 << 31:
-                instructions = []
-                instructions.append(movq(arg1, Reg("r11")))
-                instructions.append(Instr(instruction, (Reg("r11"), arg2)))
-                return instructions
+                scratch = Reg("rax") if arg2 == Reg("r11") or isinstance(arg2, Deref) and arg2.reg == "r11" else Reg("r11")
+                return [movq(arg1, scratch), Instr(instruction, (scratch, arg2))]
             case Instr(
                 instr="imulq",
                  args=(Immediate(value as val) as arg1, arg2, arg3)
@@ -1141,6 +1268,10 @@ class Compiler:
         if alignment > 0:
             prelude.append(Instr("subq", [Immediate(alignment), Reg("rsp")]))
             conclusion = [Instr("addq", [Immediate(alignment), Reg("rsp")])] + conclusion
+        if p.name == "main" and self.uses_heap:
+            prelude.append(movq(Immediate(ROOTSTACK_SIZE), Reg("rdi")))
+            prelude.append(movq(Immediate(HEAP_SIZE), Reg("rsi")))
+            prelude.append(Callq("initialize", 2))
         prelude.append(Jump(f"{p.name}.start"))
         p.blocks = {label: self.expand_tail_jumps(block, conclusion[:-1]) for label, block in p.blocks.items()}
         p.blocks = {p.name: prelude, **p.blocks, f"{p.name}.conclusion": conclusion}
@@ -1190,7 +1321,8 @@ class Compiler:
             self.log("\nsource ast:")
             self.log(ast.dump(source_ast))
             shrunk = self.shrink(source_ast)
-            simplified = self.remove_complex_operands(shrunk)
+            exposed = self.expose_allocation(shrunk)
+            simplified = self.remove_complex_operands(exposed)
             c_program = self.explicate_control(simplified)
             finished = []
             for d in self.select_instructions(c_program):
